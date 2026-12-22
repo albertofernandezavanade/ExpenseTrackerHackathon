@@ -1,0 +1,880 @@
+@page "/"
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+@using System.ComponentModel.DataAnnotations
+@using System.Globalization
+@using System.Text.Json
+@using ExpenseTracker.Web.Services
+@inject ExpenseApiClient ExpenseApi
+@inject BudgetApiClient BudgetApi
+@inject IJSRuntime JS
+
+<PageTitle>Expense Tracker</PageTitle>
+
+<main class="dashboard">
+    <header class="dashboard-header">
+        <div class="brand-lockup">
+            <div class="brand-mark" aria-hidden="true">ET</div>
+            <div>
+                <p class="eyebrow">PERSONAL FINANCE</p>
+                <h1>Expense Tracker</h1>
+            </div>
+        </div>
+        <p class="header-note">A clearer view of where your money goes.</p>
+    </header>
+
+    @if (_errorMessage is not null)
+    {
+        <div class="notice notice-error" role="alert">
+            <span>@_errorMessage</span>
+            <button type="button" class="notice-dismiss" aria-label="Dismiss error"
+                    @onclick="() => _errorMessage = null">×</button>
+        </div>
+    }
+
+    @if (_successMessage is not null)
+    {
+        <div class="notice notice-success" role="status">
+            <span>@_successMessage</span>
+            <button type="button" class="notice-dismiss" aria-label="Dismiss notification"
+                    @onclick="() => _successMessage = null">×</button>
+        </div>
+    }
+
+    <section class="summary-grid" aria-label="Monthly spending summary">
+        <article class="summary-card summary-primary">
+            <div class="summary-card-top">
+                <span class="summary-label">TOTAL THIS MONTH</span>
+                <span class="summary-icon" aria-hidden="true">$</span>
+            </div>
+            @if (_isLoading && _summary is null)
+            {
+                <div class="skeleton skeleton-total" aria-label="Loading monthly total"></div>
+            }
+            else
+            {
+                <p class="summary-value">@((_summary?.TotalSpending ?? 0m).ToString("C"))</p>
+            }
+            <p class="summary-caption">Spending in the current calendar month</p>
+        </article>
+
+        <article class="summary-card summary-count">
+            <div class="summary-card-top">
+                <span class="summary-label">RECORDED EXPENSES</span>
+                <span class="summary-icon" aria-hidden="true">#</span>
+            </div>
+            @if (_isLoading && _expenses is null)
+            {
+                <div class="skeleton skeleton-total" aria-label="Loading expense count"></div>
+            }
+            else
+            {
+                <p class="summary-value">@(_expenses?.Count ?? 0)</p>
+            }
+            <p class="summary-caption">All expenses currently on record</p>
+        </article>
+
+        @if (_summary is not null)
+        {
+            <article class="summary-card summary-categories">
+                <span class="summary-label">BY CATEGORY</span>
+                <div class="category-totals">
+                    @foreach (var category in ExpenseApiClient.Categories)
+                    {
+                        var total = _summary.CategoryTotals.TryGetValue(category, out var value)
+                            ? value
+                            : 0m;
+                        <div class="category-total-row">
+                            <span class="category-dot" aria-hidden="true"></span>
+                            <span>@category</span>
+                            <strong>@total.ToString("C")</strong>
+                        </div>
+                    }
+                </div>
+            </article>
+        }
+    </section>
+
+    @if (_allExpenses is not null && _summary is not null)
+    {
+        <SpendingAnalytics Expenses="_allExpenses" Summary="_summary" />
+    }
+
+    <section class="budget-section" aria-labelledby="budget-section-title">
+        <div class="budget-section-heading">
+            <div>
+                <p class="eyebrow">MONTHLY PLANNING</p>
+                <h2 id="budget-section-title">Monthly budgets</h2>
+            </div>
+            <span class="budget-period">CURRENT CALENDAR MONTH</span>
+        </div>
+
+        <div class="budget-management-grid">
+            <article class="budget-form-card">
+                <h3>Set a category budget</h3>
+                <p class="budget-form-description">
+                    Budgets apply globally and stay configured while the API is running.
+                </p>
+                <EditForm EditContext="_budgetEditContext" OnValidSubmit="SaveBudgetAsync">
+                    <DataAnnotationsValidator />
+                    <div class="form-field">
+                        <label for="budget-category">Category</label>
+                        <InputSelect id="budget-category" class="form-control"
+                                     @bind-Value="_budgetForm.Category">
+                            <option value="">Choose a category</option>
+                            @foreach (var category in ExpenseApiClient.Categories)
+                            {
+                                <option value="@category">@category</option>
+                            }
+                        </InputSelect>
+                        <ValidationMessage For="@(() => _budgetForm.Category)" />
+                        @if (HasExistingBudget(_budgetForm.Category))
+                        {
+                            <p class="budget-update-hint">
+                                Saving will update this category's monthly budget.
+                            </p>
+                        }
+                    </div>
+                    <div class="form-field">
+                        <label for="budget-amount">Monthly budget</label>
+                        <div class="amount-input">
+                            <span aria-hidden="true">$</span>
+                            <InputNumber id="budget-amount" class="form-control"
+                                         @bind-Value="_budgetForm.Amount"
+                                         min="0.01" step="0.01" placeholder="0.00" />
+                        </div>
+                        <ValidationMessage For="@(() => _budgetForm.Amount)" />
+                    </div>
+                    <button class="button button-primary budget-save-button" type="submit"
+                            disabled="@_isSavingBudget">
+                        @if (_isSavingBudget)
+                        {
+                            <span class="button-spinner" aria-hidden="true"></span>
+                            <span>Saving…</span>
+                        }
+                        else
+                        {
+                            <span>Save budget</span>
+                        }
+                    </button>
+                </EditForm>
+            </article>
+
+            <div class="budget-results">
+                @if (_isBudgetLoading && _budgetStatuses is null)
+                {
+                    <div class="budget-empty-state" role="status">
+                        <span class="button-spinner" aria-hidden="true"></span>
+                        <span>Loading monthly budgets…</span>
+                    </div>
+                }
+                else if (_budgetStatuses is { Count: 0 })
+                {
+                    <div class="budget-empty-state">
+                        <h3>No budgets configured</h3>
+                        <p>Choose a category and set a monthly limit to start tracking usage.</p>
+                    </div>
+                }
+                else if (_budgetStatuses is not null)
+                {
+                    <div class="budget-cards">
+                        @foreach (var budget in _budgetStatuses)
+                        {
+                            <article class="budget-card" @key="budget.Category">
+                                <div class="budget-card-heading">
+                                    <div>
+                                        <span class="category-badge">@budget.Category</span>
+                                        <h3>@budget.Category budget</h3>
+                                    </div>
+                                    <span class="budget-status-badge @GetBudgetStatusClass(budget.Status)">
+                                        @budget.Status
+                                    </span>
+                                </div>
+                                <div class="budget-metrics">
+                                    <div>
+                                        <span>Monthly budget</span>
+                                        <strong>@budget.BudgetAmount.ToString("C")</strong>
+                                    </div>
+                                    <div>
+                                        <span>Spent this month</span>
+                                        <strong>@budget.SpentAmount.ToString("C")</strong>
+                                    </div>
+                                    <div>
+                                        <span>Remaining</span>
+                                        <strong class="@(budget.RemainingAmount < 0 ? "budget-negative" : null)">
+                                            @budget.RemainingAmount.ToString("C")
+                                        </strong>
+                                    </div>
+                                </div>
+                                <div class="budget-progress-label">
+                                    <span>Usage</span>
+                                    <strong>@budget.PercentageUsed.ToString("0.##", CultureInfo.CurrentCulture)%</strong>
+                                </div>
+                                <div class="budget-progress" role="progressbar"
+                                     aria-label="@($"{budget.Category} monthly budget usage")"
+                                     aria-valuemin="0" aria-valuemax="100"
+                                     aria-valuenow="@GetBudgetProgressWidth(budget)">
+                                    <div class="budget-progress-fill @GetBudgetProgressClass(budget.Status)"
+                                         style="@($"width: {GetBudgetProgressWidth(budget)}%")">
+                                    </div>
+                                </div>
+                                <div class="budget-card-actions">
+                                    @if (_pendingBudgetDeleteCategory == budget.Category)
+                                    {
+                                        <span>Delete this budget?</span>
+                                        <button type="button" class="confirm-delete"
+                                                disabled="@(_deletingBudgetCategory == budget.Category)"
+                                                @onclick="() => DeleteBudgetAsync(budget.Category)">
+                                            Confirm
+                                        </button>
+                                        <button type="button" class="cancel-delete"
+                                                @onclick="CancelDeleteBudget">Cancel</button>
+                                    }
+                                    else
+                                    {
+                                        <button type="button" class="budget-delete-button"
+                                                @onclick="() => RequestDeleteBudget(budget.Category)">
+                                            Delete budget
+                                        </button>
+                                    }
+                                </div>
+                            </article>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    </section>
+
+    <section class="workspace-grid">
+        <article class="panel expense-form-panel">
+            <div class="panel-heading">
+                <div>
+                    @if (_editingExpenseId is not null)
+                    {
+                        <p class="eyebrow">EDIT TRANSACTION</p>
+                        <h2>Edit expense</h2>
+                    }
+                    else
+                    {
+                        <p class="eyebrow">NEW TRANSACTION</p>
+                        <h2>Add an expense</h2>
+                    }
+                </div>
+                <span class="panel-step" aria-hidden="true">+</span>
+            </div>
+
+            <EditForm EditContext="_editContext" OnValidSubmit="SaveExpenseAsync">
+                <DataAnnotationsValidator />
+                <div class="form-field">
+                    <label for="amount">Amount</label>
+                    <div class="amount-input">
+                        <span aria-hidden="true">$</span>
+                        <InputNumber id="amount" class="form-control" @bind-Value="_form.Amount"
+                                     min="0.01" step="0.01" placeholder="0.00" />
+                    </div>
+                    <ValidationMessage For="@(() => _form.Amount)" />
+                </div>
+
+                <div class="form-field">
+                    <label for="category">Category</label>
+                    <InputSelect id="category" class="form-control" @bind-Value="_form.Category">
+                        <option value="">Choose a category</option>
+                        @foreach (var category in ExpenseApiClient.Categories)
+                        {
+                            <option value="@category">@category</option>
+                        }
+                    </InputSelect>
+                    <ValidationMessage For="@(() => _form.Category)" />
+                </div>
+
+                <div class="form-field">
+                    <label for="date">Date</label>
+                    <InputDate id="date" class="form-control" @bind-Value="_form.Date" />
+                    <ValidationMessage For="@(() => _form.Date)" />
+                </div>
+
+                <div class="form-field">
+                    <label for="description">Description</label>
+                    <InputText id="description" class="form-control" @bind-Value="_form.Description"
+                               placeholder="What was this expense for?" />
+                    <ValidationMessage For="@(() => _form.Description)" />
+                </div>
+
+                <div class="form-actions">
+                    <button class="button button-primary submit-button" type="submit"
+                            disabled="@_isSubmitting">
+                        @if (_isSubmitting)
+                        {
+                            <span class="button-spinner" aria-hidden="true"></span>
+                            <span>Saving…</span>
+                        }
+                        else if (_editingExpenseId is not null)
+                        {
+                            <span>Save changes</span>
+                        }
+                        else
+                        {
+                            <span aria-hidden="true">+</span>
+                            <span>Add expense</span>
+                        }
+                    </button>
+                    @if (_editingExpenseId is not null)
+                    {
+                        <button class="button button-secondary cancel-form-button" type="button"
+                                disabled="@_isSubmitting" @onclick="CancelEdit">
+                            Cancel
+                        </button>
+                    }
+                </div>
+            </EditForm>
+        </article>
+
+        <article class="panel expenses-panel">
+            <div class="panel-heading expenses-heading">
+                <div>
+                    <p class="eyebrow">YOUR ACTIVITY</p>
+                    <h2>Recent expenses</h2>
+                </div>
+                @if (_expenses is not null)
+                {
+                    <span class="item-count">@_expenses.Count matching</span>
+                }
+            </div>
+
+            <section class="expense-filters" aria-label="Expense filters">
+                <div class="filter-fields row g-2">
+                    <div class="filter-field col-12 col-sm-6 col-lg-3">
+                        <label for="filter-start-date">Start Date</label>
+                        <InputDate id="filter-start-date" class="form-control"
+                                   @bind-Value="_filterForm.StartDate" />
+                    </div>
+                    <div class="filter-field col-12 col-sm-6 col-lg-3">
+                        <label for="filter-end-date">End Date</label>
+                        <InputDate id="filter-end-date" class="form-control"
+                                   @bind-Value="_filterForm.EndDate" />
+                    </div>
+                    <div class="filter-field filter-search-field col-12 col-lg-6">
+                        <label for="filter-search">Search Description</label>
+                        <InputText id="filter-search" class="form-control"
+                                   @bind-Value="_filterForm.Search"
+                                   placeholder="Search descriptions" />
+                    </div>
+                </div>
+                <div class="filter-actions d-flex flex-wrap gap-2 mt-3">
+                    <button class="button button-primary btn btn-success" type="button"
+                            disabled="@_isLoading" @onclick="ApplyFiltersAsync">
+                        Apply Filters
+                    </button>
+                    <button class="button button-secondary btn btn-outline-secondary" type="button"
+                            disabled="@_isLoading" @onclick="ClearFiltersAsync">
+                        Clear Filters
+                    </button>
+                    <button class="button button-primary btn btn-success" type="button"
+                            disabled="@_isExporting" @onclick="ExportCsvAsync">
+                        @if (_isExporting)
+                        {
+                            <span class="button-spinner" aria-hidden="true"></span>
+                            <span>Exporting…</span>
+                        }
+                        else
+                        {
+                            <span>Export CSV</span>
+                        }
+                    </button>
+                </div>
+                @if (_filterValidationMessage is not null)
+                {
+                    <p class="filter-validation" role="alert">@_filterValidationMessage</p>
+                }
+            </section>
+
+            @if (_isLoading)
+            {
+                <div class="loading-state" role="status">
+                    <span class="button-spinner" aria-hidden="true"></span>
+                    <span>Loading your expenses…</span>
+                </div>
+            }
+            else if (_expenses is { Count: 0 })
+            {
+                <div class="empty-state">
+                    <div class="empty-icon" aria-hidden="true">—</div>
+                    @if (HasActiveFilters)
+                    {
+                        <h3>No matching expenses</h3>
+                        <p>Try adjusting your filters or clearing them to see all expenses.</p>
+                    }
+                    else
+                    {
+                        <h3>No expenses yet</h3>
+                        <p>Your expenses will appear here after you add one.</p>
+                    }
+                </div>
+            }
+            else if (_expenses is not null)
+            {
+                <div class="table-wrap">
+                    <table class="expense-table">
+                        <thead>
+                            <tr>
+                                <th scope="col">DATE</th>
+                                <th scope="col">DESCRIPTION</th>
+                                <th scope="col">CATEGORY</th>
+                                <th scope="col" class="amount-cell">AMOUNT</th>
+                                <th scope="col"><span class="visually-hidden">Actions</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var expense in _expenses)
+                            {
+                                <tr @key="expense.Id">
+                                    <td class="date-cell">@expense.Date.ToString("MMM d, yyyy")</td>
+                                    <td class="description-cell">@expense.Description</td>
+                                    <td><span class="category-badge">@expense.Category</span></td>
+                                    <td class="amount-cell">@expense.Amount.ToString("C")</td>
+                                    <td class="action-cell">
+                                        @if (_pendingDeleteId == expense.Id)
+                                        {
+                                            <div class="delete-confirm">
+                                                <span>Delete?</span>
+                                                <button type="button" class="confirm-delete"
+                                                        disabled="@_deletingExpenseIds.Contains(expense.Id)"
+                                                        @onclick="() => DeleteExpenseAsync(expense)">
+                                                    Confirm
+                                                </button>
+                                                <button type="button" class="cancel-delete"
+                                                        @onclick="CancelDelete">Cancel</button>
+                                            </div>
+                                        }
+                                        else
+                                        {
+                                            <div class="expense-actions">
+                                                <button type="button" class="edit-button"
+                                                        aria-label="Edit @expense.Description"
+                                                        @onclick="() => EditExpense(expense)">
+                                                    Edit
+                                                </button>
+                                                <button type="button" class="delete-button"
+                                                        aria-label="Delete @expense.Description"
+                                                        @onclick="() => RequestDelete(expense.Id)">
+                                                    Delete
+                                                </button>
+                                            </div>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </article>
+    </section>
+</main>
+
+@code {
+    private ExpenseFormModel _form = new();
+    private ExpenseFilterFormModel _filterForm = new();
+    private BudgetFormModel _budgetForm = new();
+    private EditContext _editContext = default!;
+    private EditContext _budgetEditContext = default!;
+    private IReadOnlyList<ExpenseResponse>? _expenses;
+    private IReadOnlyList<ExpenseResponse>? _allExpenses;
+    private IReadOnlyList<BudgetStatusResponse>? _budgetStatuses;
+    private ExpenseSummaryResponse? _summary;
+    private readonly HashSet<Guid> _deletingExpenseIds = [];
+    private IJSObjectReference? _downloadModule;
+    private DateOnly? _activeStartDate;
+    private DateOnly? _activeEndDate;
+    private string? _activeSearch;
+    private Guid? _editingExpenseId;
+    private Guid? _pendingDeleteId;
+    private string? _pendingBudgetDeleteCategory;
+    private string? _deletingBudgetCategory;
+    private bool _isLoading;
+    private bool _isSubmitting;
+    private bool _isExporting;
+    private bool _isBudgetLoading;
+    private bool _isSavingBudget;
+    private string? _errorMessage;
+    private string? _filterValidationMessage;
+    private string? _successMessage;
+    private bool HasActiveFilters =>
+        _activeStartDate is not null ||
+        _activeEndDate is not null ||
+        !string.IsNullOrWhiteSpace(_activeSearch);
+
+    protected override async Task OnInitializedAsync()
+    {
+        _editContext = new EditContext(_form);
+        _budgetEditContext = new EditContext(_budgetForm);
+        await RefreshDataAsync();
+    }
+
+    private async Task SaveExpenseAsync()
+    {
+        _errorMessage = null;
+        _successMessage = null;
+        _isSubmitting = true;
+
+        try
+        {
+            var request = new CreateExpenseRequest(
+                _form.Amount!.Value,
+                _form.Category!,
+                _form.Date,
+                _form.Description!);
+            var isEditing = _editingExpenseId is Guid;
+
+            if (_editingExpenseId is Guid id)
+            {
+                await ExpenseApi.UpdateExpenseAsync(id, request);
+            }
+            else
+            {
+                await ExpenseApi.CreateExpenseAsync(request);
+            }
+
+            ResetForm();
+            _successMessage = isEditing
+                ? "Expense updated successfully."
+                : "Expense added successfully.";
+            await RefreshDataAsync();
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not add the expense. {exception.Message}";
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+
+    private async Task RefreshDataAsync()
+    {
+        _isLoading = true;
+        _isBudgetLoading = true;
+        _errorMessage = null;
+
+        try
+        {
+            var allExpenses = await ExpenseApi.GetExpensesAsync();
+            var expenses = HasActiveFilters
+                ? await ExpenseApi.GetExpensesAsync(
+                    _activeStartDate,
+                    _activeEndDate,
+                    _activeSearch)
+                : allExpenses;
+            var summary = await ExpenseApi.GetSummaryAsync();
+            var budgetStatuses = await BudgetApi.GetStatusesAsync();
+            _allExpenses = allExpenses;
+            _expenses = expenses;
+            _summary = summary;
+            _budgetStatuses = budgetStatuses;
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not load dashboard data. {exception.Message}";
+        }
+        finally
+        {
+            _isLoading = false;
+            _isBudgetLoading = false;
+        }
+    }
+
+    private async Task RefreshBudgetStatusesAsync()
+    {
+        _isBudgetLoading = true;
+        try
+        {
+            _budgetStatuses = await BudgetApi.GetStatusesAsync();
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not refresh monthly budgets. {exception.Message}";
+        }
+        finally
+        {
+            _isBudgetLoading = false;
+        }
+    }
+
+    private async Task SaveBudgetAsync()
+    {
+        _errorMessage = null;
+        _successMessage = null;
+        _isSavingBudget = true;
+        var category = _budgetForm.Category!;
+
+        try
+        {
+            await BudgetApi.SaveBudgetAsync(category, _budgetForm.Amount!.Value);
+            _budgetForm = new BudgetFormModel();
+            _budgetEditContext = new EditContext(_budgetForm);
+            _successMessage = $"{category} monthly budget saved.";
+            await RefreshBudgetStatusesAsync();
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not save the {category} budget. {exception.Message}";
+        }
+        finally
+        {
+            _isSavingBudget = false;
+        }
+    }
+
+    private void RequestDeleteBudget(string category)
+    {
+        _successMessage = null;
+        _pendingBudgetDeleteCategory = category;
+    }
+
+    private void CancelDeleteBudget() => _pendingBudgetDeleteCategory = null;
+
+    private async Task DeleteBudgetAsync(string category)
+    {
+        _errorMessage = null;
+        _deletingBudgetCategory = category;
+        try
+        {
+            await BudgetApi.DeleteBudgetAsync(category);
+            _pendingBudgetDeleteCategory = null;
+            _successMessage = $"{category} monthly budget deleted.";
+            await RefreshBudgetStatusesAsync();
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not delete the {category} budget. {exception.Message}";
+        }
+        finally
+        {
+            _deletingBudgetCategory = null;
+        }
+    }
+
+    private bool HasExistingBudget(string? category) =>
+        category is not null &&
+        _budgetStatuses?.Any(budget => budget.Category == category) == true;
+
+    private static string GetBudgetProgressWidth(BudgetStatusResponse budget) =>
+        Math.Clamp(budget.PercentageUsed, 0m, 100m)
+            .ToString("0.##", CultureInfo.InvariantCulture);
+
+    private static string GetBudgetStatusClass(string status) => status switch
+    {
+        "Normal" => "budget-status-normal",
+        "Warning" => "budget-status-warning",
+        "Reached" => "budget-status-reached",
+        "Exceeded" => "budget-status-exceeded",
+        _ => "budget-status-unknown"
+    };
+
+    private static string GetBudgetProgressClass(string status) => status switch
+    {
+        "Normal" => "budget-progress-normal",
+        "Warning" => "budget-progress-warning",
+        "Reached" => "budget-progress-reached",
+        "Exceeded" => "budget-progress-exceeded",
+        _ => "budget-progress-unknown"
+    };
+
+    private async Task ApplyFiltersAsync()
+    {
+        _filterValidationMessage = null;
+        if (_filterForm.StartDate is DateOnly startDate &&
+            _filterForm.EndDate is DateOnly endDate &&
+            startDate > endDate)
+        {
+            _filterValidationMessage = "Start Date must be on or before End Date.";
+            return;
+        }
+
+        var start = _filterForm.StartDate;
+        var end = _filterForm.EndDate;
+        var search = string.IsNullOrWhiteSpace(_filterForm.Search)
+            ? null
+            : _filterForm.Search.Trim();
+
+        _isLoading = true;
+        _errorMessage = null;
+        _successMessage = null;
+
+        try
+        {
+            var expenses = await ExpenseApi.GetExpensesAsync(start, end, search);
+            _activeStartDate = start;
+            _activeEndDate = end;
+            _activeSearch = search;
+            _expenses = expenses;
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not apply expense filters. {exception.Message}";
+        }
+        finally
+        {
+            _isLoading = false;
+        }
+    }
+
+    private async Task ClearFiltersAsync()
+    {
+        _filterForm = new ExpenseFilterFormModel();
+        await ApplyFiltersAsync();
+    }
+
+    private async Task ExportCsvAsync()
+    {
+        _errorMessage = null;
+        _isExporting = true;
+
+        try
+        {
+            var file = await ExpenseApi.ExportExpensesCsvAsync(
+                _activeStartDate,
+                _activeEndDate,
+                _activeSearch);
+            _downloadModule ??= await JS.InvokeAsync<IJSObjectReference>(
+                "import",
+                "./js/downloadCsv.js");
+
+            using var stream = new MemoryStream(file.Content, writable: false);
+            using var streamReference = new DotNetStreamReference(stream);
+            await _downloadModule.InvokeVoidAsync(
+                "downloadCsv",
+                file.FileName,
+                streamReference);
+        }
+        catch (Exception exception) when (
+            IsApiFailure(exception) || exception is JSException)
+        {
+            _errorMessage = $"Could not export your expenses. {exception.Message}";
+        }
+        finally
+        {
+            _isExporting = false;
+        }
+    }
+
+    private void RequestDelete(Guid id)
+    {
+        _successMessage = null;
+        _pendingDeleteId = id;
+    }
+
+    private void EditExpense(ExpenseResponse expense)
+    {
+        _errorMessage = null;
+        _successMessage = null;
+        _pendingDeleteId = null;
+        _editingExpenseId = expense.Id;
+        _form = new ExpenseFormModel
+        {
+            Amount = expense.Amount,
+            Category = expense.Category,
+            Date = expense.Date.Date,
+            Description = expense.Description
+        };
+        _editContext = new EditContext(_form);
+    }
+
+    private void CancelEdit()
+    {
+        _errorMessage = null;
+        _editingExpenseId = null;
+        ResetForm();
+    }
+
+    private void CancelDelete() => _pendingDeleteId = null;
+
+    private async Task DeleteExpenseAsync(ExpenseResponse expense)
+    {
+        _errorMessage = null;
+        _deletingExpenseIds.Add(expense.Id);
+
+        try
+        {
+            await ExpenseApi.DeleteExpenseAsync(expense.Id);
+            _pendingDeleteId = null;
+            _successMessage = "Expense deleted successfully.";
+            await RefreshDataAsync();
+        }
+        catch (Exception exception) when (IsApiFailure(exception))
+        {
+            _errorMessage = $"Could not delete the expense. {exception.Message}";
+        }
+        finally
+        {
+            _deletingExpenseIds.Remove(expense.Id);
+        }
+    }
+
+    private void ResetForm()
+    {
+        _editingExpenseId = null;
+        _form = new ExpenseFormModel();
+        _editContext = new EditContext(_form);
+    }
+
+    private static bool IsApiFailure(Exception exception) =>
+        exception is HttpRequestException or ExpenseApiException or
+            BudgetApiException or JsonException or InvalidDataException;
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_downloadModule is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _downloadModule.DisposeAsync();
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+    }
+
+    private sealed class ExpenseFormModel
+    {
+        [Required(ErrorMessage = "Enter an amount.")]
+        [Range(typeof(decimal), "0.01", "999999999", ErrorMessage = "Amount must be greater than zero.")]
+        public decimal? Amount { get; set; }
+
+        [Required(ErrorMessage = "Choose a category.")]
+        [RegularExpression("^(Food|Transport|Entertainment|Shopping|Bills)$",
+            ErrorMessage = "Choose one of the listed categories.")]
+        public string? Category { get; set; }
+
+        public DateTime Date { get; set; } = DateTime.Today;
+
+        [Required(ErrorMessage = "Enter a description.")]
+        public string? Description { get; set; }
+    }
+
+    private sealed class ExpenseFilterFormModel
+    {
+        public DateOnly? StartDate { get; set; }
+
+        public DateOnly? EndDate { get; set; }
+
+        public string? Search { get; set; }
+    }
+
+    private sealed class BudgetFormModel
+    {
+        [Required(ErrorMessage = "Choose a category.")]
+        [RegularExpression("^(Food|Transport|Entertainment|Shopping|Bills)$",
+            ErrorMessage = "Choose one of the listed categories.")]
+        public string? Category { get; set; }
+
+        [Required(ErrorMessage = "Enter a budget amount.")]
+        [Range(typeof(decimal), "0.01", "999999999", ErrorMessage = "Budget must be greater than zero.")]
+        public decimal? Amount { get; set; }
+    }
+}

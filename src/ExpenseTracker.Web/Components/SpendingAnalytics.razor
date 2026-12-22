@@ -1,0 +1,138 @@
+@implements IAsyncDisposable
+@using ExpenseTracker.Web.Services
+@inject IJSRuntime JS
+
+<section class="analytics-section" aria-labelledby="analytics-title">
+    <div class="analytics-heading">
+        <div>
+            <p class="eyebrow">UNDERSTAND YOUR SPENDING</p>
+            <h2 id="analytics-title">Spending Analytics</h2>
+        </div>
+        <span class="analytics-period">CURRENT MONTH</span>
+    </div>
+
+    @if (_chartError is not null)
+    {
+        <div class="notice notice-error" role="alert">@_chartError</div>
+    }
+
+    <div class="analytics-grid">
+        <article class="analytics-card">
+            <div class="analytics-card-heading">
+                <h3>Spending by Category</h3>
+                <span class="analytics-chart-icon category-chart-icon" aria-hidden="true"></span>
+            </div>
+            <div class="analytics-chart-frame">
+                <canvas @ref="_categoryCanvas"
+                        role="img"
+                        aria-label="Doughnut chart showing spending by category for the current month"></canvas>
+                @if (!_hasCategoryData)
+                {
+                    <div class="chart-empty-state">No category spending this month</div>
+                }
+            </div>
+        </article>
+
+        <article class="analytics-card">
+            <div class="analytics-card-heading">
+                <h3>Daily Spending Trend</h3>
+                <span class="analytics-chart-icon trend-chart-icon" aria-hidden="true"></span>
+            </div>
+            <div class="analytics-chart-frame">
+                <canvas @ref="_dailyCanvas"
+                        role="img"
+                        aria-label="Line chart showing daily spending for the current month"></canvas>
+                @if (!_hasDailyData)
+                {
+                    <div class="chart-empty-state">No daily spending to display</div>
+                }
+            </div>
+        </article>
+    </div>
+</section>
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<ExpenseResponse> Expenses { get; set; } = [];
+
+    [Parameter, EditorRequired]
+    public ExpenseSummaryResponse Summary { get; set; } = new(0, new Dictionary<string, decimal>());
+
+    private ElementReference _categoryCanvas;
+    private ElementReference _dailyCanvas;
+    private IJSObjectReference? _module;
+    private IReadOnlyList<ExpenseResponse>? _lastExpenses;
+    private ExpenseSummaryResponse? _lastSummary;
+    private bool _chartsNeedRender = true;
+    private bool _hasCategoryData;
+    private bool _hasDailyData;
+    private string? _chartError;
+
+    protected override void OnParametersSet()
+    {
+        if (ReferenceEquals(_lastExpenses, Expenses) &&
+            ReferenceEquals(_lastSummary, Summary))
+        {
+            return;
+        }
+
+        _lastExpenses = Expenses;
+        _lastSummary = Summary;
+        _chartsNeedRender = true;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_chartsNeedRender)
+        {
+            return;
+        }
+
+        _chartsNeedRender = false;
+
+        try
+        {
+            _module ??= await JS.InvokeAsync<IJSObjectReference>(
+                "import",
+                "./js/spendingCharts.js");
+
+            _hasCategoryData = await _module.InvokeAsync<bool>(
+                "renderCategoryChart",
+                _categoryCanvas,
+                Summary.CategoryTotals);
+
+            _hasDailyData = await _module.InvokeAsync<bool>(
+                "renderDailyTrendChart",
+                _dailyCanvas,
+                Expenses);
+
+            _chartError = null;
+        }
+        catch (JSException exception)
+        {
+            _chartError = $"Charts could not be rendered. {exception.Message}";
+        }
+
+        StateHasChanged();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_module is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _module.InvokeVoidAsync(
+                "destroyCharts",
+                _categoryCanvas,
+                _dailyCanvas);
+            await _module.DisposeAsync();
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+    }
+}

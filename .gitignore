@@ -1,0 +1,51 @@
+# .NET build and publish output
+[Bb]in/
+[Oo]bj/
+[Aa]rtifacts/
+.verification/
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.rsuser
+*.sln.docstates
+
+# Visual Studio Code local settings
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+*.code-workspace
+
+# Test results and coverage
+[Tt]est[Rr]esults/
+*.trx
+coverage/
+coverage*/
+*.coverage
+*.coveragexml
+
+# User-specific and local environment files
+appsettings.Local.json
+secrets.json
+.env
+.env.*
+!.env.example
+
+# Logs, caches, and temporary files
+logs/
+*.log
+*.cache
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+*.pid
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini
